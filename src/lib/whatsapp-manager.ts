@@ -1124,8 +1124,33 @@ export async function sendLiveWhatsAppInteractiveButtons(
       return { sent: false, waMessageId: null, error: 'Failed to build interactive WhatsApp message' }
     }
 
+    const additionalNodes = [
+      {
+        tag: 'biz',
+        attrs: {},
+        content: [
+          {
+            tag: 'interactive',
+            attrs: { type: 'native_flow', v: '1' },
+            content: [
+              {
+                tag: 'native_flow',
+                attrs: { v: '9', name: 'mixed' },
+              },
+            ],
+          },
+        ],
+      },
+      ...(!target.jid.endsWith('@g.us')
+        ? [{ tag: 'bot', attrs: { biz_bot: '1' } }]
+        : []),
+    ]
+
     await withTimeout(
-      sock.relayMessage(target.jid, waMessage.message, { messageId: waMessage.key.id }),
+      sock.relayMessage(target.jid, waMessage.message, {
+        messageId: waMessage.key.id,
+        additionalNodes: additionalNodes as never,
+      }),
       15000,
       'WhatsApp sendInteractiveButtons'
     )
