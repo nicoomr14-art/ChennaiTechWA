@@ -4,6 +4,8 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
+  proto,
   useMultiFileAuthState,
   type WASocket,
 } from '@whiskeysockets/baileys'
@@ -1001,4 +1003,138 @@ export async function sendLiveWhatsAppFileByUrl(
     caption,
     type: resolvedKind,
   })
+}
+
+export interface InteractiveButtonInput {
+  type: 'url' | 'call' | 'copy' | 'reply'
+  buttonId?: string
+  buttonText: string
+  url?: string
+  phoneNumber?: string
+  copyCode?: string
+}
+
+export async function sendLiveWhatsAppInteractiveButtons(
+  instanceId: string,
+  jid: string,
+  options: {
+    header?: string
+    body: string
+    footer?: string
+    buttons: InteractiveButtonInput[]
+  }
+): Promise<{ sent: boolean; waMessageId?: string | null; jid?: string; error?: string }> {
+  const sock = await getOpenSocket(instanceId)
+  if (!sock) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: 'WhatsApp session is not connected. Re-scan QR or wait for reconnect.',
+    }
+  }
+
+  const target = await resolveTargetJid(sock, jid)
+  if (!target.ok) {
+    return { sent: false, waMessageId: null, error: target.error }
+  }
+
+  const flowButtons = options.buttons.slice(0, 3).map((btn, idx) => {
+    const id = btn.buttonId || `btn_${idx + 1}`
+    const displayText = String(btn.buttonText || '').slice(0, 25)
+    if (btn.type === 'url') {
+      const url = String(btn.url || '').trim()
+      return {
+        name: 'cta_url',
+        buttonParamsJson: JSON.stringify({
+          display_text: displayText,
+          url,
+          merchant_url: url,
+        }),
+      }
+    }
+    if (btn.type === 'call') {
+      return {
+        name: 'cta_call',
+        buttonParamsJson: JSON.stringify({
+          display_text: displayText,
+          phone_number: String(btn.phoneNumber || '').trim(),
+        }),
+      }
+    }
+    if (btn.type === 'copy') {
+      return {
+        name: 'cta_copy',
+        buttonParamsJson: JSON.stringify({
+          display_text: displayText,
+          id,
+          copy_code: String(btn.copyCode || '').trim(),
+        }),
+      }
+    }
+    return {
+      name: 'quick_reply',
+      buttonParamsJson: JSON.stringify({
+        display_text: displayText,
+        id,
+      }),
+    }
+  })
+
+  if (flowButtons.length === 0) {
+    return { sent: false, waMessageId: null, error: 'At least one button is required' }
+  }
+
+  try {
+    const interactiveMessage = proto.Message.InteractiveMessage.create({
+      body: proto.Message.InteractiveMessage.Body.create({ text: options.body }),
+      ...(options.footer
+        ? { footer: proto.Message.InteractiveMessage.Footer.create({ text: options.footer }) }
+        : {}),
+      ...(options.header
+        ? {
+            header: proto.Message.InteractiveMessage.Header.create({
+              title: options.header,
+              subtitle: '',
+              hasMediaAttachment: false,
+            }),
+          }
+        : {}),
+      nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+        buttons: flowButtons,
+      }),
+    })
+
+    const waMessage = generateWAMessageFromContent(
+      target.jid,
+      {
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage,
+          },
+        },
+      },
+      { userJid: sock.user?.id || target.jid }
+    )
+
+    if (!waMessage.message || !waMessage.key?.id) {
+      return { sent: false, waMessageId: null, error: 'Failed to build interactive WhatsApp message' }
+    }
+
+    await withTimeout(
+      sock.relayMessage(target.jid, waMessage.message, { messageId: waMessage.key.id }),
+      15000,
+      'WhatsApp sendInteractiveButtons'
+    )
+    return { sent: true, waMessageId: waMessage.key.id, jid: target.jid }
+  } catch (err) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: err instanceof Error ? err.message : 'Failed to send interactive buttons message',
+    }
+  }
 }
