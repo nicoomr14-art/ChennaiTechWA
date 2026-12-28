@@ -76,41 +76,7 @@ export interface MockPartnerClientEntry {
   revenue_this_month: number
 }
 
-const initialPartnerClientsList: MockPartnerClientEntry[] = [
-  {
-    id: 'client-1',
-    name: 'Acme Corp',
-    email: 'billing@acme.com',
-    instance_id: 'inst-101',
-    instance_name: 'Acme WhatsApp',
-    tariff_id: 'tariff-unlimited',
-    revenue_share_pct: 0,
-    created_at: '2024-02-15T10:00:00Z',
-    revenue_this_month: 0,
-  },
-  {
-    id: 'client-2',
-    name: 'Beta Inc',
-    email: 'admin@beta.io',
-    instance_id: 'inst-102',
-    instance_name: 'Beta Support',
-    tariff_id: 'tariff-unlimited',
-    revenue_share_pct: 0,
-    created_at: '2024-03-20T14:00:00Z',
-    revenue_this_month: 0,
-  },
-  {
-    id: 'client-3',
-    name: 'Gamma LLC',
-    email: 'ops@gamma.co',
-    instance_id: 'inst-103',
-    instance_name: 'Gamma Marketing',
-    tariff_id: 'tariff-unlimited',
-    revenue_share_pct: 0,
-    created_at: '2024-04-10T09:00:00Z',
-    revenue_this_month: 0,
-  },
-]
+const initialPartnerClientsList: MockPartnerClientEntry[] = []
 
 export const DEMO_INSTANCE_IDS = new Set(['inst-1', 'inst-2', 'inst-3'])
 

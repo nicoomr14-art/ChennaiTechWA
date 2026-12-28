@@ -1,7 +1,7 @@
 'use client'
 
 import * as React from 'react'
-import { Plus, Users, Infinity as InfinityIcon, Smartphone, CheckCircle, Copy, Check } from 'lucide-react'
+import { Plus, Users, Infinity as InfinityIcon, Smartphone, CheckCircle, Copy, Check, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -26,6 +26,7 @@ export default function PartnerPage() {
   const [createError, setCreateError] = React.useState('')
   const [partnerId, setPartnerId] = React.useState('CTWA-PARTNER-001')
   const [copiedPartnerId, setCopiedPartnerId] = React.useState(false)
+  const [deletingId, setDeletingId] = React.useState<string | null>(null)
   const creatingRef = React.useRef(false)
 
   React.useEffect(() => {
@@ -88,6 +89,26 @@ export default function PartnerPage() {
     } finally {
       creatingRef.current = false
       setCreating(false)
+    }
+  }
+
+  const handleDeleteClient = async (client: MockPartnerClientEntry) => {
+    if (!confirm(`Delete client "${client.name}"?`)) return
+    setDeletingId(client.id)
+    try {
+      const res = await fetch(`/api/partner/clients/${encodeURIComponent(client.id)}`, {
+        method: 'DELETE',
+      })
+      if (res.ok) {
+        setClients((prev) => prev.filter((c) => c.id !== client.id))
+      } else {
+        const data = await res.json().catch(() => ({}))
+        alert(data.error || 'Failed to delete client')
+      }
+    } catch {
+      alert('Failed to delete client')
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -219,7 +240,7 @@ export default function PartnerPage() {
         <CardContent>
           {loading ? (
             Array.from({ length: 5 }).map((_, i) => (
-              <SkeletonTableRow key={i} columns={5} />
+              <SkeletonTableRow key={i} columns={6} />
             ))
           ) : clients.length === 0 ? (
             <div className="py-12 text-center">
@@ -240,6 +261,7 @@ export default function PartnerPage() {
                   <TableHead>Plan</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead>Since</TableHead>
+                  <TableHead className="w-20 text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -264,6 +286,21 @@ export default function PartnerPage() {
                         <Badge variant="neutral">Active</Badge>
                       </TableCell>
                       <TableCell className="text-sm text-text-muted">{formatDate(client.created_at)}</TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="text-danger hover:text-danger hover:bg-danger-light"
+                          onClick={() => void handleDeleteClient(client)}
+                          disabled={deletingId === client.id}
+                          loading={deletingId === client.id}
+                          aria-label={`Delete ${client.name}`}
+                          title={`Delete ${client.name}`}
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </Button>
+                      </TableCell>
                     </TableRow>
                   )
                 })}
