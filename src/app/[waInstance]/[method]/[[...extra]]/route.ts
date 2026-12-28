@@ -10,10 +10,13 @@ import {
 } from '@/lib/mock-data'
 import { ensureStoreHydrated, persistChat, persistMessage } from '@/lib/persistence'
 import {
+  sendLiveWhatsAppContact,
   sendLiveWhatsAppFileByUrl,
   sendLiveWhatsAppInteractiveButtons,
+  sendLiveWhatsAppLocation,
   sendLiveWhatsAppMediaBuffer,
   sendLiveWhatsAppMessage,
+  sendLiveWhatsAppPoll,
   syncLiveWhatsAppGroups,
   type InteractiveButtonInput,
 } from '@/lib/whatsapp-manager'
@@ -354,7 +357,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     }
   }
 
-  if (method === 'sendInteractiveButtons' || method === 'sendInteractiveButtonsReply') {
+  if (
+    method === 'sendInteractiveButtons' ||
+    method === 'sendInteractiveButtonsReply' ||
+    method === 'sendButtons'
+  ) {
     try {
       const body = await request.json()
       const rawChatId = String(body.chatId || body.phone || '').trim()
@@ -406,7 +413,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         type: 'buttons' as const,
         direction: 'outgoing' as const,
         status: live.sent ? ('sent' as const) : ('failed' as const),
-        content: { body: messageBody, header, footer, buttons },
+        content: { body: live.renderedText || messageBody, header, footer, buttons },
         timestamp: now,
         message_id_wa: live.waMessageId || null,
         quoted_message_id: null,
@@ -493,7 +500,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         type: 'template' as const,
         direction: 'outgoing' as const,
         status: live.sent ? ('sent' as const) : ('failed' as const),
-        content: { body: messageBody, footer, buttons },
+        content: { body: live.renderedText || messageBody, footer, buttons },
         timestamp: now,
         message_id_wa: live.waMessageId || null,
         quoted_message_id: null,
@@ -516,6 +523,251 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         )
       }
 
+      return NextResponse.json({ idMessage: live.waMessageId || msgId })
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 })
+    }
+  }
+
+  if (method === 'sendListMessage') {
+    try {
+      const body = await request.json()
+      const rawChatId = String(body.chatId || body.phone || '').trim()
+      const title = body.title ? String(body.title).trim() : undefined
+      const messageBody = String(body.message || body.body || '').trim()
+      const footer = body.footer ? String(body.footer).trim() : undefined
+      const sections: Array<{ title?: string; rows?: Array<{ title?: string; description?: string }> }> =
+        Array.isArray(body.sections) ? body.sections : []
+
+      if (!rawChatId || !messageBody) {
+        return NextResponse.json({ error: 'chatId and message are required' }, { status: 400 })
+      }
+
+      const menuLines: string[] = []
+      let num = 1
+      for (const sec of sections) {
+        if (sec.title) menuLines.push(`\n*${sec.title}*`)
+        for (const row of sec.rows || []) {
+          const rowTitle = String(row.title || '').trim()
+          const desc = row.description ? ` — ${String(row.description).trim()}` : ''
+          if (rowTitle) menuLines.push(`${num++}. ${rowTitle}${desc}`)
+        }
+      }
+      const composed = [title ? `*${title}*` : '', messageBody, menuLines.join('\n'), footer ? `_${footer}_` : '']
+        .filter(Boolean)
+        .join('\n\n')
+
+      const targetJid = normalizeWhatsAppJid(rawChatId)
+      const live = await sendLiveWhatsAppMessage(instance.id, targetJid, composed)
+      const now = new Date().toISOString()
+      const chat = upsertInstanceChat({ instanceId: instance.id, jid: targetJid, updatedAt: now })
+      const msgId = `msg-${Date.now()}`
+      const newMessage = {
+        id: msgId,
+        instance_id: instance.id,
+        chat_id: chat.id,
+        type: 'list' as const,
+        direction: 'outgoing' as const,
+        status: live.sent ? ('sent' as const) : ('failed' as const),
+        content: { body: composed, title, footer, sections },
+        timestamp: now,
+        message_id_wa: live.waMessageId || null,
+        quoted_message_id: null,
+        media_url: null,
+        media_size: null,
+        media_mime_type: null,
+        error_message: live.sent ? null : live.error || 'Failed to send list message',
+        is_from_me: true,
+        created_at: now,
+        updated_at: now,
+      }
+      mockMessages.push(newMessage)
+      chat.last_message_id = msgId
+      await Promise.all([persistMessage(newMessage), persistChat(chat)])
+
+      if (!live.sent) {
+        return NextResponse.json(
+          { error: live.error || 'Failed to send list message', idMessage: msgId, status: 'failed' },
+          { status: 503 }
+        )
+      }
+      return NextResponse.json({ idMessage: live.waMessageId || msgId })
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 })
+    }
+  }
+
+  if (method === 'sendPoll') {
+    try {
+      const body = await request.json()
+      const rawChatId = String(body.chatId || body.phone || '').trim()
+      const question = String(body.message || body.question || '').trim()
+      const rawOptions: Array<string | { optionName?: string }> = Array.isArray(body.options)
+        ? body.options
+        : []
+      const values = rawOptions
+        .map((o) => (typeof o === 'string' ? o : String(o?.optionName || '')))
+        .filter(Boolean)
+
+      if (!rawChatId || !question || values.length < 2) {
+        return NextResponse.json(
+          { error: 'chatId, message, and at least 2 options are required' },
+          { status: 400 }
+        )
+      }
+
+      const targetJid = normalizeWhatsAppJid(rawChatId)
+      const live = await sendLiveWhatsAppPoll(instance.id, targetJid, {
+        question,
+        values,
+        multipleAnswers: Boolean(body.multipleAnswers),
+      })
+      const now = new Date().toISOString()
+      const chat = upsertInstanceChat({ instanceId: instance.id, jid: targetJid, updatedAt: now })
+      const msgId = `msg-${Date.now()}`
+      const newMessage = {
+        id: msgId,
+        instance_id: instance.id,
+        chat_id: chat.id,
+        type: 'poll' as const,
+        direction: 'outgoing' as const,
+        status: live.sent ? ('sent' as const) : ('failed' as const),
+        content: { body: `${question}\n${values.map((v, i) => `${i + 1}. ${v}`).join('\n')}` },
+        timestamp: now,
+        message_id_wa: live.waMessageId || null,
+        quoted_message_id: null,
+        media_url: null,
+        media_size: null,
+        media_mime_type: null,
+        error_message: live.sent ? null : live.error || 'Failed to send poll',
+        is_from_me: true,
+        created_at: now,
+        updated_at: now,
+      }
+      mockMessages.push(newMessage)
+      chat.last_message_id = msgId
+      await Promise.all([persistMessage(newMessage), persistChat(chat)])
+
+      if (!live.sent) {
+        return NextResponse.json(
+          { error: live.error || 'Failed to send poll', idMessage: msgId, status: 'failed' },
+          { status: 503 }
+        )
+      }
+      return NextResponse.json({ idMessage: live.waMessageId || msgId })
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 })
+    }
+  }
+
+  if (method === 'sendLocation') {
+    try {
+      const body = await request.json()
+      const rawChatId = String(body.chatId || body.phone || '').trim()
+      const latitude = Number(body.latitude)
+      const longitude = Number(body.longitude)
+      if (!rawChatId || Number.isNaN(latitude) || Number.isNaN(longitude)) {
+        return NextResponse.json(
+          { error: 'chatId, latitude, and longitude are required' },
+          { status: 400 }
+        )
+      }
+      const targetJid = normalizeWhatsAppJid(rawChatId)
+      const live = await sendLiveWhatsAppLocation(instance.id, targetJid, {
+        latitude,
+        longitude,
+        name: body.nameLocation ? String(body.nameLocation) : body.name ? String(body.name) : undefined,
+        address: body.address ? String(body.address) : undefined,
+      })
+      const now = new Date().toISOString()
+      const chat = upsertInstanceChat({ instanceId: instance.id, jid: targetJid, updatedAt: now })
+      const msgId = `msg-${Date.now()}`
+      const newMessage = {
+        id: msgId,
+        instance_id: instance.id,
+        chat_id: chat.id,
+        type: 'location' as const,
+        direction: 'outgoing' as const,
+        status: live.sent ? ('sent' as const) : ('failed' as const),
+        content: { body: body.nameLocation || body.address || `${latitude}, ${longitude}` },
+        timestamp: now,
+        message_id_wa: live.waMessageId || null,
+        quoted_message_id: null,
+        media_url: null,
+        media_size: null,
+        media_mime_type: null,
+        error_message: live.sent ? null : live.error || 'Failed to send location',
+        is_from_me: true,
+        created_at: now,
+        updated_at: now,
+      }
+      mockMessages.push(newMessage)
+      chat.last_message_id = msgId
+      await Promise.all([persistMessage(newMessage), persistChat(chat)])
+
+      if (!live.sent) {
+        return NextResponse.json(
+          { error: live.error || 'Failed to send location', idMessage: msgId, status: 'failed' },
+          { status: 503 }
+        )
+      }
+      return NextResponse.json({ idMessage: live.waMessageId || msgId })
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 })
+    }
+  }
+
+  if (method === 'sendContact') {
+    try {
+      const body = await request.json()
+      const rawChatId = String(body.chatId || body.phone || '').trim()
+      const contact = body.contact || body
+      const phoneContact = String(contact.phoneContact || '').trim()
+      if (!rawChatId || !phoneContact) {
+        return NextResponse.json(
+          { error: 'chatId and contact.phoneContact are required' },
+          { status: 400 }
+        )
+      }
+      const targetJid = normalizeWhatsAppJid(rawChatId)
+      const live = await sendLiveWhatsAppContact(instance.id, targetJid, {
+        phoneContact,
+        firstName: contact.firstName ? String(contact.firstName) : undefined,
+        lastName: contact.lastName ? String(contact.lastName) : undefined,
+        company: contact.company ? String(contact.company) : undefined,
+      })
+      const now = new Date().toISOString()
+      const chat = upsertInstanceChat({ instanceId: instance.id, jid: targetJid, updatedAt: now })
+      const msgId = `msg-${Date.now()}`
+      const newMessage = {
+        id: msgId,
+        instance_id: instance.id,
+        chat_id: chat.id,
+        type: 'contact' as const,
+        direction: 'outgoing' as const,
+        status: live.sent ? ('sent' as const) : ('failed' as const),
+        content: { body: [contact.firstName, contact.lastName, phoneContact].filter(Boolean).join(' ') },
+        timestamp: now,
+        message_id_wa: live.waMessageId || null,
+        quoted_message_id: null,
+        media_url: null,
+        media_size: null,
+        media_mime_type: null,
+        error_message: live.sent ? null : live.error || 'Failed to send contact',
+        is_from_me: true,
+        created_at: now,
+        updated_at: now,
+      }
+      mockMessages.push(newMessage)
+      chat.last_message_id = msgId
+      await Promise.all([persistMessage(newMessage), persistChat(chat)])
+
+      if (!live.sent) {
+        return NextResponse.json(
+          { error: live.error || 'Failed to send contact', idMessage: msgId, status: 'failed' },
+          { status: 503 }
+        )
+      }
       return NextResponse.json({ idMessage: live.waMessageId || msgId })
     } catch {
       return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 })

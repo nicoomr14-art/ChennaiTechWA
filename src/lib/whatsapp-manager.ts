@@ -4,8 +4,6 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  generateWAMessageFromContent,
-  proto,
   useMultiFileAuthState,
   type WASocket,
 } from '@whiskeysockets/baileys'
@@ -1014,6 +1012,41 @@ export interface InteractiveButtonInput {
   copyCode?: string
 }
 
+export function formatInteractiveButtonsText(options: {
+  header?: string
+  body: string
+  footer?: string
+  buttons: InteractiveButtonInput[]
+}): string {
+  const parts: string[] = []
+  if (options.header?.trim()) {
+    parts.push(`*${options.header.trim()}*`)
+  }
+  if (options.body?.trim()) {
+    parts.push(options.body.trim())
+  }
+  if (options.buttons.length > 0) {
+    const lines = options.buttons.map((btn, idx) => {
+      const label = btn.buttonText?.trim() || `Option ${idx + 1}`
+      if (btn.type === 'url' && btn.url?.trim()) {
+        return `🔗 ${label}: ${btn.url.trim()}`
+      }
+      if (btn.type === 'call' && btn.phoneNumber?.trim()) {
+        return `📞 ${label}: ${btn.phoneNumber.trim()}`
+      }
+      if (btn.type === 'copy' && btn.copyCode?.trim()) {
+        return `📋 ${label}: \`${btn.copyCode.trim()}\``
+      }
+      return `${idx + 1}. ${label}`
+    })
+    parts.push(lines.join('\n'))
+  }
+  if (options.footer?.trim()) {
+    parts.push(`_${options.footer.trim()}_`)
+  }
+  return parts.join('\n\n')
+}
+
 export async function sendLiveWhatsAppInteractiveButtons(
   instanceId: string,
   jid: string,
@@ -1023,6 +1056,19 @@ export async function sendLiveWhatsAppInteractiveButtons(
     footer?: string
     buttons: InteractiveButtonInput[]
   }
+): Promise<{ sent: boolean; waMessageId?: string | null; jid?: string; renderedText?: string; error?: string }> {
+  const renderedText = formatInteractiveButtonsText(options)
+  if (!renderedText.trim()) {
+    return { sent: false, waMessageId: null, error: 'Message body is required' }
+  }
+  const result = await sendLiveWhatsAppMessage(instanceId, jid, renderedText)
+  return { ...result, renderedText }
+}
+
+export async function sendLiveWhatsAppPoll(
+  instanceId: string,
+  jid: string,
+  options: { question: string; values: string[]; multipleAnswers?: boolean }
 ): Promise<{ sent: boolean; waMessageId?: string | null; jid?: string; error?: string }> {
   const sock = await getOpenSocket(instanceId)
   if (!sock) {
@@ -1032,134 +1078,122 @@ export async function sendLiveWhatsAppInteractiveButtons(
       error: 'WhatsApp session is not connected. Re-scan QR or wait for reconnect.',
     }
   }
-
   const target = await resolveTargetJid(sock, jid)
   if (!target.ok) {
     return { sent: false, waMessageId: null, error: target.error }
   }
-
-  const flowButtons = options.buttons.slice(0, 3).map((btn, idx) => {
-    const id = btn.buttonId || `btn_${idx + 1}`
-    const displayText = String(btn.buttonText || '').slice(0, 25)
-    if (btn.type === 'url') {
-      const url = String(btn.url || '').trim()
-      return {
-        name: 'cta_url',
-        buttonParamsJson: JSON.stringify({
-          display_text: displayText,
-          url,
-          merchant_url: url,
-        }),
-      }
-    }
-    if (btn.type === 'call') {
-      return {
-        name: 'cta_call',
-        buttonParamsJson: JSON.stringify({
-          display_text: displayText,
-          phone_number: String(btn.phoneNumber || '').trim(),
-        }),
-      }
-    }
-    if (btn.type === 'copy') {
-      return {
-        name: 'cta_copy',
-        buttonParamsJson: JSON.stringify({
-          display_text: displayText,
-          id,
-          copy_code: String(btn.copyCode || '').trim(),
-        }),
-      }
-    }
-    return {
-      name: 'quick_reply',
-      buttonParamsJson: JSON.stringify({
-        display_text: displayText,
-        id,
-      }),
-    }
-  })
-
-  if (flowButtons.length === 0) {
-    return { sent: false, waMessageId: null, error: 'At least one button is required' }
+  const values = options.values.map((v) => String(v || '').trim()).filter(Boolean).slice(0, 12)
+  if (!options.question.trim() || values.length < 2) {
+    return { sent: false, waMessageId: null, error: 'Poll question and at least 2 options are required' }
   }
-
   try {
-    const interactiveMessage = proto.Message.InteractiveMessage.create({
-      body: proto.Message.InteractiveMessage.Body.create({ text: options.body }),
-      ...(options.footer
-        ? { footer: proto.Message.InteractiveMessage.Footer.create({ text: options.footer }) }
-        : {}),
-      ...(options.header
-        ? {
-            header: proto.Message.InteractiveMessage.Header.create({
-              title: options.header,
-              subtitle: '',
-              hasMediaAttachment: false,
-            }),
-          }
-        : {}),
-      nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-        buttons: flowButtons,
-      }),
-    })
-
-    const waMessage = generateWAMessageFromContent(
-      target.jid,
-      {
-        viewOnceMessage: {
-          message: {
-            messageContextInfo: {
-              deviceListMetadata: {},
-              deviceListMetadataVersion: 2,
-            },
-            interactiveMessage,
-          },
+    const sent = await withTimeout(
+      sock.sendMessage(target.jid, {
+        poll: {
+          name: options.question.trim(),
+          values,
+          selectableCount: options.multipleAnswers ? values.length : 1,
         },
-      },
-      { userJid: sock.user?.id || target.jid }
-    )
-
-    if (!waMessage.message || !waMessage.key?.id) {
-      return { sent: false, waMessageId: null, error: 'Failed to build interactive WhatsApp message' }
-    }
-
-    const additionalNodes = [
-      {
-        tag: 'biz',
-        attrs: {},
-        content: [
-          {
-            tag: 'interactive',
-            attrs: { type: 'native_flow', v: '1' },
-            content: [
-              {
-                tag: 'native_flow',
-                attrs: { v: '9', name: 'mixed' },
-              },
-            ],
-          },
-        ],
-      },
-      ...(!target.jid.endsWith('@g.us')
-        ? [{ tag: 'bot', attrs: { biz_bot: '1' } }]
-        : []),
-    ]
-
-    await withTimeout(
-      sock.relayMessage(target.jid, waMessage.message, {
-        messageId: waMessage.key.id,
-        additionalNodes: additionalNodes as never,
       }),
       15000,
-      'WhatsApp sendInteractiveButtons'
+      'WhatsApp sendPoll'
     )
-    return { sent: true, waMessageId: waMessage.key.id, jid: target.jid }
+    return { sent: true, waMessageId: sent?.key?.id || null, jid: target.jid }
   } catch (err) {
     return {
       sent: false,
       waMessageId: null,
-      error: err instanceof Error ? err.message : 'Failed to send interactive buttons message',
+      error: err instanceof Error ? err.message : 'Failed to send poll',
+    }
+  }
+}
+
+export async function sendLiveWhatsAppLocation(
+  instanceId: string,
+  jid: string,
+  options: { latitude: number; longitude: number; name?: string; address?: string }
+): Promise<{ sent: boolean; waMessageId?: string | null; jid?: string; error?: string }> {
+  const sock = await getOpenSocket(instanceId)
+  if (!sock) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: 'WhatsApp session is not connected. Re-scan QR or wait for reconnect.',
+    }
+  }
+  const target = await resolveTargetJid(sock, jid)
+  if (!target.ok) {
+    return { sent: false, waMessageId: null, error: target.error }
+  }
+  try {
+    const sent = await withTimeout(
+      sock.sendMessage(target.jid, {
+        location: {
+          degreesLatitude: options.latitude,
+          degreesLongitude: options.longitude,
+          ...(options.name ? { name: options.name } : {}),
+          ...(options.address ? { address: options.address } : {}),
+        },
+      }),
+      15000,
+      'WhatsApp sendLocation'
+    )
+    return { sent: true, waMessageId: sent?.key?.id || null, jid: target.jid }
+  } catch (err) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: err instanceof Error ? err.message : 'Failed to send location',
+    }
+  }
+}
+
+export async function sendLiveWhatsAppContact(
+  instanceId: string,
+  jid: string,
+  options: { phoneContact: string; firstName?: string; lastName?: string; company?: string }
+): Promise<{ sent: boolean; waMessageId?: string | null; jid?: string; error?: string }> {
+  const sock = await getOpenSocket(instanceId)
+  if (!sock) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: 'WhatsApp session is not connected. Re-scan QR or wait for reconnect.',
+    }
+  }
+  const target = await resolveTargetJid(sock, jid)
+  if (!target.ok) {
+    return { sent: false, waMessageId: null, error: target.error }
+  }
+  const fullName = [options.firstName, options.lastName].filter(Boolean).join(' ').trim() || options.phoneContact
+  const phoneDigits = options.phoneContact.replace(/\D/g, '')
+  const vcard = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    `FN:${fullName}`,
+    options.company ? `ORG:${options.company}` : '',
+    `TEL;type=CELL;type=VOICE;waid=${phoneDigits}:+${phoneDigits}`,
+    'END:VCARD',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  try {
+    const sent = await withTimeout(
+      sock.sendMessage(target.jid, {
+        contacts: {
+          displayName: fullName,
+          contacts: [{ vcard }],
+        },
+      }),
+      15000,
+      'WhatsApp sendContact'
+    )
+    return { sent: true, waMessageId: sent?.key?.id || null, jid: target.jid }
+  } catch (err) {
+    return {
+      sent: false,
+      waMessageId: null,
+      error: err instanceof Error ? err.message : 'Failed to send contact',
     }
   }
 }
